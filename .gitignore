@@ -1,4 +1,7 @@
 # Byte-compiled / optimized / DLL files
+tests
+uploader
+docs
 __pycache__/
 *.py[cod]
 *$py.class

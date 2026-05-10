@@ -26,6 +26,13 @@ from uploader.ks_uploader.main import (
     cookie_auth as kuaishou_cookie_auth,
     ks_setup,
 )
+from uploader.toutiao_uploader.main import (
+    TOUTIAO_PUBLISH_STRATEGY_IMMEDIATE,
+    TOUTIAO_PUBLISH_STRATEGY_SCHEDULED,
+    ToutiaoNote,
+    cookie_auth as toutiao_cookie_auth,
+    toutiao_setup,
+)
 from uploader.xiaohongshu_uploader.main import (
     XIAOHONGSHU_PUBLISH_STRATEGY_IMMEDIATE,
     XIAOHONGSHU_PUBLISH_STRATEGY_SCHEDULED,
@@ -122,6 +129,19 @@ class XiaohongshuNoteUploadRequest:
 
 
 @dataclass(slots=True)
+class ToutiaoNoteUploadRequest:
+    account_name: str
+    image_files: list[Path]
+    title: str
+    note: str
+    tags: list[str]
+    publish_date: datetime | int
+    publish_strategy: str = TOUTIAO_PUBLISH_STRATEGY_IMMEDIATE
+    debug: bool = True
+    headless: bool = True
+
+
+@dataclass(slots=True)
 class BilibiliVideoUploadRequest:
     account_name: str
     video_file: Path
@@ -202,6 +222,18 @@ async def check_xiaohongshu_account(account_name: str) -> bool:
     if not account_file.exists():
         return False
     return await xiaohongshu_cookie_auth(str(account_file))
+
+
+async def login_toutiao_account(account_name: str, headless: bool = True) -> dict:
+    account_file = resolve_account_file("toutiao", account_name)
+    return await toutiao_setup(str(account_file), handle=True, return_detail=True, headless=headless)
+
+
+async def check_toutiao_account(account_name: str) -> bool:
+    account_file = resolve_account_file("toutiao", account_name)
+    if not account_file.exists():
+        return False
+    return await toutiao_cookie_auth(str(account_file))
 
 
 async def login_bilibili_account(account_name: str) -> dict:
@@ -378,6 +410,29 @@ async def upload_xiaohongshu_note(request: XiaohongshuNoteUploadRequest) -> Path
     return account_file
 
 
+async def upload_toutiao_note(request: ToutiaoNoteUploadRequest) -> Path:
+    account_file = resolve_account_file("toutiao", request.account_name)
+    is_ready = await toutiao_setup(str(account_file), handle=False)
+    if not is_ready:
+        raise RuntimeError(
+            f"Toutiao cookie is missing or expired: {account_file}. Run `sau toutiao login --account {request.account_name}` first."
+        )
+
+    app = ToutiaoNote(
+        image_paths=[str(path) for path in request.image_files],
+        title=request.title,
+        note=request.note,
+        tags=request.tags,
+        publish_date=request.publish_date,
+        account_file=str(account_file),
+        publish_strategy=request.publish_strategy,
+        debug=request.debug,
+        headless=request.headless,
+    )
+    await app.main()
+    return account_file
+
+
 async def upload_bilibili_video(request: BilibiliVideoUploadRequest) -> Path:
     account_file = resolve_account_file("bilibili", request.account_name)
     if not account_file.exists():
@@ -525,6 +580,24 @@ def build_parser() -> argparse.ArgumentParser:
     xiaohongshu_upload_note_parser.add_argument("--tags", default="", help="Comma-separated tags, such as tag1,tag2")
     xiaohongshu_upload_note_parser.add_argument("--schedule", type=schedule_value, help=f"Schedule time in {schedule_help}")
     add_runtime_flags(xiaohongshu_upload_note_parser)
+
+    toutiao_parser = platform_parsers.add_parser("toutiao", help="Toutiao operations")
+    toutiao_actions = toutiao_parser.add_subparsers(dest="action", required=True)
+
+    for action_name in ("login", "check"):
+        action_parser = toutiao_actions.add_parser(action_name, help=f"Toutiao {action_name}")
+        action_parser.add_argument("--account", required=True, help="Toutiao user-defined account_name")
+        if action_name == "login":
+            add_runtime_flags(action_parser)
+
+    toutiao_upload_note_parser = toutiao_actions.add_parser("upload-note", help="Upload one note to Toutiao")
+    toutiao_upload_note_parser.add_argument("--account", required=True, help="Toutiao user-defined account_name")
+    toutiao_upload_note_parser.add_argument("--images", nargs="+", type=existing_file_path, default=[], help="Optional image file paths")
+    toutiao_upload_note_parser.add_argument("--title", required=True, help="Note title")
+    toutiao_upload_note_parser.add_argument("--note", default="", help="Optional note content")
+    toutiao_upload_note_parser.add_argument("--tags", default="", help="Comma-separated tags, such as tag1,tag2")
+    toutiao_upload_note_parser.add_argument("--schedule", type=schedule_value, help=f"Schedule time in {schedule_help}")
+    add_runtime_flags(toutiao_upload_note_parser)
 
     bilibili_parser = platform_parsers.add_parser("bilibili", help="Bilibili operations")
     bilibili_actions = bilibili_parser.add_subparsers(dest="action", required=True)
@@ -698,6 +771,39 @@ async def dispatch(args: argparse.Namespace) -> int:
             return 0
 
         raise RuntimeError(f"Unsupported Xiaohongshu action: {args.action}")
+
+    if args.platform == "toutiao":
+        if args.action == "login":
+            result = await login_toutiao_account(args.account, headless=args.headless)
+            if not result["success"]:
+                raise RuntimeError(result["message"])
+            print(f"Toutiao login flow completed: {result['account_file']}")
+            return 0
+
+        if args.action == "check":
+            is_valid = await check_toutiao_account(args.account)
+            print("valid" if is_valid else "invalid")
+            return 0 if is_valid else 1
+
+        publish_strategy = TOUTIAO_PUBLISH_STRATEGY_SCHEDULED if args.schedule else TOUTIAO_PUBLISH_STRATEGY_IMMEDIATE
+
+        if args.action == "upload-note":
+            request = ToutiaoNoteUploadRequest(
+                account_name=args.account,
+                image_files=parse_image_files(args.images),
+                title=args.title,
+                note=args.note,
+                tags=parse_tags(args.tags),
+                publish_date=args.schedule or 0,
+                publish_strategy=publish_strategy,
+                debug=args.debug,
+                headless=args.headless,
+            )
+            await upload_toutiao_note(request)
+            print(f"Toutiao note upload submitted: {len(request.image_files)} images")
+            return 0
+
+        raise RuntimeError(f"Unsupported Toutiao action: {args.action}")
 
     if args.platform == "bilibili":
         if args.action == "login":
